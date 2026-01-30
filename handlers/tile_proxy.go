@@ -7,6 +7,7 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
+	"sort"
 	"strconv"
 	"strings"
 	"sync"
@@ -17,23 +18,19 @@ import (
 )
 
 type TileProxyHandler struct {
-	cacheDir      string
-	cacheTTL      time.Duration
-	memoryCache   map[string]*CacheEntry
-	cacheMutex    sync.RWMutex
-	client        *http.Client
-	requestCount  int64
-	cacheHits     int64
-	cacheMisses   int64
-	totalBytes    int64
-	subdomainIdx  uint32
-}
-
-type CacheEntry struct {
-	Data      []byte
-	CachedAt  time.Time
-	ExpiresAt time.Time
-	HitCount  int64
+	cacheDir       string
+	tilesDir       string // Permanent tiles storage directory
+	cacheTTL       time.Duration
+	client         *http.Client
+	railwayClient  *http.Client // Separate client for OpenRailwayMap (no compression)
+	requestCount   int64
+	cacheHits      int64
+	cacheMisses    int64
+	totalBytes     int64
+	subdomainIdx   uint32
+	// Request tracking for statistics
+	tileHits       sync.Map // map[string]*int64 - tracks hits per tile (z/x/y)
+	zoomHits       sync.Map // map[string]*int64 - tracks hits per zoom level
 }
 
 func NewTileProxyHandler() *TileProxyHandler {
@@ -43,6 +40,13 @@ func NewTileProxyHandler() *TileProxyHandler {
 	}
 	os.MkdirAll(cacheDir, 0755)
 
+	// Permanent tiles storage directory
+	tilesDir := os.Getenv("TILES_DIR")
+	if tilesDir == "" {
+		tilesDir = "./tiles"
+	}
+	os.MkdirAll(tilesDir, 0755)
+
 	cacheTTLHours := 24
 	if ttl := os.Getenv("CACHE_TTL_HOURS"); ttl != "" {
 		if hours, err := strconv.Atoi(ttl); err == nil {
@@ -51,9 +55,9 @@ func NewTileProxyHandler() *TileProxyHandler {
 	}
 
 	handler := &TileProxyHandler{
-		cacheDir:    cacheDir,
-		cacheTTL:    time.Duration(cacheTTLHours) * time.Hour,
-		memoryCache: make(map[string]*CacheEntry),
+		cacheDir: cacheDir,
+		tilesDir: tilesDir,
+		cacheTTL: time.Duration(cacheTTLHours) * time.Hour,
 		client: &http.Client{
 			Timeout: 30 * time.Second,
 			Transport: &http.Transport{
@@ -61,6 +65,15 @@ func NewTileProxyHandler() *TileProxyHandler {
 				MaxIdleConnsPerHost: 10,
 				IdleConnTimeout:     30 * time.Second,
 				DisableCompression:  false,
+			},
+		},
+		railwayClient: &http.Client{
+			Timeout: 30 * time.Second,
+			Transport: &http.Transport{
+				MaxIdleConns:        100,
+				MaxIdleConnsPerHost: 10,
+				IdleConnTimeout:     30 * time.Second,
+				DisableCompression:  true, // OpenRailwayMap blocks Accept-Encoding header
 			},
 		},
 	}
@@ -81,20 +94,20 @@ func (h *TileProxyHandler) ProxyCartoDB(c *gin.Context) {
 
 	// Validate style parameter
 	validStyles := map[string]bool{
-		"light_all":        true,
-		"dark_all":         true,
-		"light_nolabels":   true,
-		"dark_nolabels":    true,
-		"light_only_labels": true,
-		"dark_only_labels":  true,
-		"voyager":          true,
-		"voyager_nolabels": true,
-		"voyager_only_labels": true,
-		"positron":         true,
-		"positron_nolabels": true,
-		"positron_only_labels": true,
-		"dark_matter":      true,
-		"dark_matter_nolabels": true,
+		"light_all":             true,
+		"dark_all":              true,
+		"light_nolabels":        true,
+		"dark_nolabels":         true,
+		"light_only_labels":     true,
+		"dark_only_labels":      true,
+		"voyager":               true,
+		"voyager_nolabels":      true,
+		"voyager_only_labels":   true,
+		"positron":              true,
+		"positron_nolabels":     true,
+		"positron_only_labels":  true,
+		"dark_matter":           true,
+		"dark_matter_nolabels":  true,
 		"dark_matter_only_labels": true,
 	}
 
@@ -128,32 +141,11 @@ func (h *TileProxyHandler) ProxyCartoDB(c *gin.Context) {
 		cacheKey += "_retina"
 	}
 
-	// Try memory cache first
-	h.cacheMutex.RLock()
-	if entry, exists := h.memoryCache[cacheKey]; exists && time.Now().Before(entry.ExpiresAt) {
-		atomic.AddInt64(&entry.HitCount, 1)
-		h.cacheMutex.RUnlock()
-		atomic.AddInt64(&h.cacheHits, 1)
-		h.serveCachedTile(c, entry.Data, true)
-		return
-	}
-	h.cacheMutex.RUnlock()
-
 	// Try file cache
 	cacheFilePath := h.getCacheFilePath(cacheKey)
 	if fileInfo, err := os.Stat(cacheFilePath); err == nil {
 		if time.Since(fileInfo.ModTime()) < h.cacheTTL {
 			if data, err := os.ReadFile(cacheFilePath); err == nil {
-				// Update memory cache
-				h.cacheMutex.Lock()
-				h.memoryCache[cacheKey] = &CacheEntry{
-					Data:      data,
-					CachedAt:  fileInfo.ModTime(),
-					ExpiresAt: fileInfo.ModTime().Add(h.cacheTTL),
-					HitCount:  1,
-				}
-				h.cacheMutex.Unlock()
-
 				atomic.AddInt64(&h.cacheHits, 1)
 				h.serveCachedTile(c, data, true)
 				return
@@ -165,6 +157,7 @@ func (h *TileProxyHandler) ProxyCartoDB(c *gin.Context) {
 	atomic.AddInt64(&h.cacheMisses, 1)
 	tileData, err := h.fetchTileFromCartoDB(style, z, x, y, isRetina)
 	if err != nil {
+		c.Header("Cache-Control", "no-store, no-cache, must-revalidate")
 		c.JSON(http.StatusInternalServerError, gin.H{"error": fmt.Sprintf("Failed to fetch tile: %v", err)})
 		return
 	}
@@ -172,8 +165,8 @@ func (h *TileProxyHandler) ProxyCartoDB(c *gin.Context) {
 	// Update statistics
 	atomic.AddInt64(&h.totalBytes, int64(len(tileData)))
 
-	// Cache the tile
-	go h.cacheTile(cacheKey, cacheFilePath, tileData)
+	// Cache the tile to disk
+	go h.cacheTile(cacheFilePath, tileData)
 
 	// Serve the tile
 	h.serveCachedTile(c, tileData, false)
@@ -234,46 +227,8 @@ func (h *TileProxyHandler) serveCachedTile(c *gin.Context, data []byte, fromCach
 	c.Data(http.StatusOK, "image/png", data)
 }
 
-func (h *TileProxyHandler) cacheTile(cacheKey, filePath string, data []byte) {
-	now := time.Now()
-	expiresAt := now.Add(h.cacheTTL)
-
-	// Update memory cache
-	h.cacheMutex.Lock()
-	h.memoryCache[cacheKey] = &CacheEntry{
-		Data:      data,
-		CachedAt:  now,
-		ExpiresAt: expiresAt,
-		HitCount:  0,
-	}
-
-	// Limit memory cache size
-	maxMemoryCacheSize := 5000
-	if envSize := os.Getenv("MAX_MEMORY_CACHE_SIZE"); envSize != "" {
-		if size, err := strconv.Atoi(envSize); err == nil {
-			maxMemoryCacheSize = size
-		}
-	}
-
-	if len(h.memoryCache) > maxMemoryCacheSize {
-		// Remove least recently used entries
-		var oldestKey string
-		var oldestTime time.Time = time.Now()
-
-		for key, entry := range h.memoryCache {
-			if entry.CachedAt.Before(oldestTime) {
-				oldestTime = entry.CachedAt
-				oldestKey = key
-			}
-		}
-
-		if oldestKey != "" {
-			delete(h.memoryCache, oldestKey)
-		}
-	}
-	h.cacheMutex.Unlock()
-
-	// Save to file cache
+func (h *TileProxyHandler) cacheTile(filePath string, data []byte) {
+	// Save to file cache only
 	if err := os.MkdirAll(filepath.Dir(filePath), 0755); err == nil {
 		os.WriteFile(filePath, data, 0644)
 	}
@@ -294,18 +249,7 @@ func (h *TileProxyHandler) startCacheCleanup() {
 }
 
 func (h *TileProxyHandler) cleanupCache() {
-	now := time.Now()
-
-	// Clean memory cache
-	h.cacheMutex.Lock()
-	for key, entry := range h.memoryCache {
-		if now.After(entry.ExpiresAt) {
-			delete(h.memoryCache, key)
-		}
-	}
-	h.cacheMutex.Unlock()
-
-	// Clean file cache
+	// Clean file cache only
 	filepath.Walk(h.cacheDir, func(path string, info os.FileInfo, err error) error {
 		if err != nil || info.IsDir() {
 			return nil
@@ -320,20 +264,6 @@ func (h *TileProxyHandler) cleanupCache() {
 }
 
 func (h *TileProxyHandler) GetCacheStats(c *gin.Context) {
-	h.cacheMutex.RLock()
-	memoryCount := len(h.memoryCache)
-	
-	// Calculate top hit tiles
-	type tileHit struct {
-		key  string
-		hits int64
-	}
-	var topHits []tileHit
-	for key, entry := range h.memoryCache {
-		topHits = append(topHits, tileHit{key: key, hits: entry.HitCount})
-	}
-	h.cacheMutex.RUnlock()
-
 	// Count file cache entries
 	fileCount := 0
 	var totalFileSize int64
@@ -356,34 +286,26 @@ func (h *TileProxyHandler) GetCacheStats(c *gin.Context) {
 	}
 
 	c.JSON(http.StatusOK, gin.H{
-		"memory_cache": gin.H{
-			"entries": memoryCount,
-			"max_entries": 5000,
-		},
 		"file_cache": gin.H{
-			"entries": fileCount,
+			"entries":       fileCount,
 			"total_size_mb": float64(totalFileSize) / 1024 / 1024,
 		},
 		"statistics": gin.H{
-			"total_requests": totalRequests,
-			"cache_hits": cacheHits,
-			"cache_misses": cacheMisses,
-			"hit_ratio_percent": hitRatio,
+			"total_requests":     totalRequests,
+			"cache_hits":         cacheHits,
+			"cache_misses":       cacheMisses,
+			"hit_ratio_percent":  hitRatio,
 			"total_bytes_served": atomic.LoadInt64(&h.totalBytes),
 		},
 		"config": gin.H{
-			"cache_ttl_hours": int(h.cacheTTL.Hours()),
-			"cache_directory": h.cacheDir,
+			"cache_ttl_hours":  int(h.cacheTTL.Hours()),
+			"cache_directory":  h.cacheDir,
+			"cache_type":       "ssd_only",
 		},
 	})
 }
 
 func (h *TileProxyHandler) ClearCache(c *gin.Context) {
-	// Clear memory cache
-	h.cacheMutex.Lock()
-	h.memoryCache = make(map[string]*CacheEntry)
-	h.cacheMutex.Unlock()
-
 	// Clear file cache
 	os.RemoveAll(h.cacheDir)
 	os.MkdirAll(h.cacheDir, 0755)
@@ -403,4 +325,321 @@ func (h *TileProxyHandler) ClearCache(c *gin.Context) {
 func isValidCoordinate(coord string) bool {
 	_, err := strconv.Atoi(coord)
 	return err == nil
+}
+
+// incrementHitCounter efficiently increments a counter in sync.Map
+func (h *TileProxyHandler) incrementHitCounter(m *sync.Map, key string) {
+	if val, ok := m.Load(key); ok {
+		atomic.AddInt64(val.(*int64), 1)
+	} else {
+		newVal := new(int64)
+		*newVal = 1
+		if actual, loaded := m.LoadOrStore(key, newVal); loaded {
+			atomic.AddInt64(actual.(*int64), 1)
+		}
+	}
+}
+
+// TileInfo represents information about a stored tile
+type TileInfo struct {
+	Path        string `json:"path"`
+	URL         string `json:"url"`
+	OriginalURL string `json:"original_url"`
+	Z           string `json:"z"`
+	X           string `json:"x"`
+	Y           string `json:"y"`
+	Size        int64  `json:"size_bytes"`
+	Modified    string `json:"modified"`
+}
+
+// TileHitInfo represents hit statistics for a tile
+type TileHitInfo struct {
+	TileKey     string `json:"tile"`
+	URL         string `json:"url"`
+	OriginalURL string `json:"original_url"`
+	Hits        int64  `json:"hits"`
+}
+
+// GetRequestStats returns statistics about most requested tiles
+func (h *TileProxyHandler) GetRequestStats(c *gin.Context) {
+	baseURL := c.Request.Host
+	scheme := "http"
+	if c.Request.TLS != nil {
+		scheme = "https"
+	}
+	if proto := c.GetHeader("X-Forwarded-Proto"); proto != "" {
+		scheme = proto
+	}
+
+	// Collect tile hits
+	var tileHits []TileHitInfo
+	h.tileHits.Range(func(key, value interface{}) bool {
+		tileKey := key.(string)
+		hits := atomic.LoadInt64(value.(*int64))
+		parts := strings.Split(tileKey, "/")
+		if len(parts) == 3 {
+			tileHits = append(tileHits, TileHitInfo{
+				TileKey:     tileKey,
+				URL:         fmt.Sprintf("%s://%s/railway/%s.png", scheme, baseURL, tileKey),
+				OriginalURL: fmt.Sprintf("https://a.tiles.openrailwaymap.org/standard/%s.png", tileKey),
+				Hits:        hits,
+			})
+		}
+		return true
+	})
+
+	// Sort by hits descending
+	sort.Slice(tileHits, func(i, j int) bool {
+		return tileHits[i].Hits > tileHits[j].Hits
+	})
+
+	// Get top 100 most requested
+	topTiles := tileHits
+	if len(topTiles) > 100 {
+		topTiles = topTiles[:100]
+	}
+
+	// Collect zoom level stats
+	zoomStats := make(map[string]int64)
+	var totalHits int64
+	h.zoomHits.Range(func(key, value interface{}) bool {
+		z := key.(string)
+		hits := atomic.LoadInt64(value.(*int64))
+		zoomStats[z] = hits
+		totalHits += hits
+		return true
+	})
+
+	c.JSON(http.StatusOK, gin.H{
+		"top_requested_tiles": topTiles,
+		"requests_by_zoom":    zoomStats,
+		"total_tile_requests": totalHits,
+		"unique_tiles_requested": len(tileHits),
+	})
+}
+
+// ListStoredTiles returns a list of all permanently stored tiles
+func (h *TileProxyHandler) ListStoredTiles(c *gin.Context) {
+	baseURL := c.Request.Host
+	scheme := "http"
+	if c.Request.TLS != nil {
+		scheme = "https"
+	}
+	// Check for X-Forwarded-Proto header
+	if proto := c.GetHeader("X-Forwarded-Proto"); proto != "" {
+		scheme = proto
+	}
+
+	var tiles []TileInfo
+	var totalSize int64
+	tileCount := 0
+
+	railwayDir := filepath.Join(h.tilesDir, "openrailwaymap")
+	filepath.Walk(railwayDir, func(path string, info os.FileInfo, err error) error {
+		if err != nil || info.IsDir() {
+			return nil
+		}
+
+		if !strings.HasSuffix(path, ".png") {
+			return nil
+		}
+
+		// Parse z/x/y from path
+		relPath, _ := filepath.Rel(railwayDir, path)
+		parts := strings.Split(relPath, string(filepath.Separator))
+		if len(parts) != 3 {
+			return nil
+		}
+
+		z := parts[0]
+		x := parts[1]
+		y := strings.TrimSuffix(parts[2], ".png")
+
+		tileCount++
+		totalSize += info.Size()
+
+		tiles = append(tiles, TileInfo{
+			Path:        relPath,
+			URL:         fmt.Sprintf("%s://%s/railway/%s/%s/%s.png", scheme, baseURL, z, x, y),
+			OriginalURL: fmt.Sprintf("https://a.tiles.openrailwaymap.org/standard/%s/%s/%s.png", z, x, y),
+			Z:           z,
+			X:           x,
+			Y:           y,
+			Size:        info.Size(),
+			Modified:    info.ModTime().Format(time.RFC3339),
+		})
+
+		return nil
+	})
+
+	// Group by zoom level for stats
+	zoomStats := make(map[string]int)
+	for _, tile := range tiles {
+		zoomStats[tile.Z]++
+	}
+
+	c.JSON(http.StatusOK, gin.H{
+		"tiles": tiles,
+		"stats": gin.H{
+			"total_tiles":      tileCount,
+			"total_size_bytes": totalSize,
+			"total_size_mb":    float64(totalSize) / 1024 / 1024,
+			"tiles_by_zoom":    zoomStats,
+			"storage_dir":      railwayDir,
+		},
+	})
+}
+
+// Valid OpenRailwayMap styles
+var validRailwayStyles = map[string]bool{
+	"standard":        true,
+	"maxspeed":        true,
+	"signals":         true,
+	"electrification": true,
+}
+
+// ProxyOpenRailwayMapSmart handles OpenRailwayMap tile requests with automatic style detection
+// Supports both /railway/{z}/{x}/{y} and /railway/{style}/{z}/{x}/{y}
+func (h *TileProxyHandler) ProxyOpenRailwayMapSmart(c *gin.Context) {
+	p1 := c.Param("p1")
+	p2 := c.Param("p2")
+	p3 := c.Param("p3")
+	p4 := c.Param("p4")
+
+	var style, z, x, y string
+
+	// Check if p1 is a style name or a z coordinate
+	if validRailwayStyles[p1] {
+		// /railway/{style}/{z}/{x}/{y}
+		style = p1
+		z = p2
+		x = p3
+		y = p4
+	} else {
+		// /railway/{z}/{x}/{y}
+		style = "standard"
+		z = p1
+		x = p2
+		y = p3
+	}
+
+	h.proxyOpenRailwayMapWithParams(c, style, z, x, y)
+}
+
+// ProxyOpenRailwayMap handles OpenRailwayMap tile requests (legacy, kept for compatibility)
+func (h *TileProxyHandler) ProxyOpenRailwayMap(c *gin.Context) {
+	h.proxyOpenRailwayMapWithParams(c, "standard", c.Param("z"), c.Param("x"), c.Param("y"))
+}
+
+// proxyOpenRailwayMapWithParams handles the actual proxy logic for OpenRailwayMap
+func (h *TileProxyHandler) proxyOpenRailwayMapWithParams(c *gin.Context, style, z, x, y string) {
+	atomic.AddInt64(&h.requestCount, 1)
+
+	// Validate coordinates
+	if !isValidCoordinate(z) || !isValidCoordinate(x) {
+		c.JSON(http.StatusBadRequest, gin.H{"error": "Invalid coordinates"})
+		return
+	}
+
+	// Handle .png extension
+	y = strings.TrimSuffix(y, ".png")
+
+	if !isValidCoordinate(y) {
+		c.JSON(http.StatusBadRequest, gin.H{"error": "Invalid y coordinate"})
+		return
+	}
+
+	// Track request statistics (efficient, lock-free)
+	tileKey := fmt.Sprintf("%s/%s/%s/%s", style, z, x, y)
+	h.incrementHitCounter(&h.tileHits, tileKey)
+	h.incrementHitCounter(&h.zoomHits, z)
+
+	// Check permanent tiles storage first (no TTL - permanent)
+	tilePath := h.getRailwayTilePath(style, z, x, y)
+	if data, err := os.ReadFile(tilePath); err == nil {
+		atomic.AddInt64(&h.cacheHits, 1)
+		h.serveCachedTile(c, data, true)
+		return
+	}
+
+	// Backwards compatibility: check old path for standard tiles
+	if style == "standard" {
+		oldTilePath := filepath.Join(h.tilesDir, "openrailwaymap", z, x, y+".png")
+		if data, err := os.ReadFile(oldTilePath); err == nil {
+			atomic.AddInt64(&h.cacheHits, 1)
+			h.serveCachedTile(c, data, true)
+			return
+		}
+	}
+
+	// Not in permanent storage - fetch from OpenRailwayMap
+	atomic.AddInt64(&h.cacheMisses, 1)
+	tileData, err := h.fetchTileFromOpenRailwayMap(style, z, x, y)
+	if err != nil {
+		c.Header("Cache-Control", "no-store, no-cache, must-revalidate")
+		c.JSON(http.StatusInternalServerError, gin.H{"error": fmt.Sprintf("Failed to fetch tile: %v", err)})
+		return
+	}
+
+	// Update statistics
+	atomic.AddInt64(&h.totalBytes, int64(len(tileData)))
+
+	// Save tile to permanent storage
+	go h.saveRailwayTile(tilePath, tileData)
+
+	// Serve the tile
+	h.serveCachedTile(c, tileData, false)
+}
+
+// getRailwayTilePath returns the permanent storage path for a railway tile
+func (h *TileProxyHandler) getRailwayTilePath(style, z, x, y string) string {
+	return filepath.Join(h.tilesDir, "openrailwaymap", style, z, x, y+".png")
+}
+
+// saveRailwayTile saves a tile to permanent storage
+func (h *TileProxyHandler) saveRailwayTile(tilePath string, data []byte) {
+	if err := os.MkdirAll(filepath.Dir(tilePath), 0755); err == nil {
+		os.WriteFile(tilePath, data, 0644)
+	}
+}
+
+func (h *TileProxyHandler) fetchTileFromOpenRailwayMap(style, z, x, y string) ([]byte, error) {
+	// Use subdomain rotation for load balancing
+	subdomains := []string{"a", "b", "c"}
+	idx := atomic.AddUint32(&h.subdomainIdx, 1) % uint32(len(subdomains))
+	subdomain := subdomains[idx]
+
+	// Build URL
+	tileURL := fmt.Sprintf("https://%s.tiles.openrailwaymap.org/%s/%s/%s/%s.png",
+		subdomain, style, z, x, y)
+
+	// Create request
+	req, err := http.NewRequest("GET", tileURL, nil)
+	if err != nil {
+		return nil, fmt.Errorf("failed to create request: %v", err)
+	}
+
+	// Set headers - OpenRailwayMap requires proper browser headers including Referer
+	req.Header.Set("User-Agent", "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36")
+	req.Header.Set("Referer", "https://www.openrailwaymap.org/")
+	req.Header.Set("Accept", "image/webp,image/apng,image/*,*/*;q=0.8")
+
+	// Make request using railwayClient (has DisableCompression=true)
+	resp, err := h.railwayClient.Do(req)
+	if err != nil {
+		return nil, fmt.Errorf("failed to fetch tile: %v", err)
+	}
+	defer resp.Body.Close()
+
+	if resp.StatusCode != http.StatusOK {
+		return nil, fmt.Errorf("OpenRailwayMap returned status: %d", resp.StatusCode)
+	}
+
+	// Read response
+	data, err := io.ReadAll(resp.Body)
+	if err != nil {
+		return nil, fmt.Errorf("failed to read response: %v", err)
+	}
+
+	return data, nil
 }

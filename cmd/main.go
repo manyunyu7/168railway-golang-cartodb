@@ -20,7 +20,7 @@ func main() {
 	// Get server port from environment or use default
 	port := os.Getenv("PORT")
 	if port == "" {
-		port = "8081"
+		port = "8082"
 	}
 
 	// Set Gin mode from environment
@@ -56,14 +56,24 @@ func main() {
 		})
 	})
 
-	// Map tile endpoints
+	// Map tile endpoints - CartoDB
 	router.GET("/tiles/:style/:z/:x/:y", tileHandler.ProxyCartoDB)
+	router.GET("/cartodb/:style/:z/:x/:y", tileHandler.ProxyCartoDB)
+
+	// Map tile endpoints - OpenRailwayMap
+	// Uses smart handler that detects style vs z coordinate
+	router.GET("/railway/:p1/:p2/:p3", tileHandler.ProxyOpenRailwayMapSmart)
+	router.GET("/railway/:p1/:p2/:p3/:p4", tileHandler.ProxyOpenRailwayMapSmart)
+	router.GET("/openrailwaymap/:p1/:p2/:p3", tileHandler.ProxyOpenRailwayMapSmart)
+	router.GET("/openrailwaymap/:p1/:p2/:p3/:p4", tileHandler.ProxyOpenRailwayMapSmart)
+
+	// Cache management
 	router.GET("/stats", tileHandler.GetCacheStats)
 	router.GET("/cache/clear", tileHandler.ClearCache)
 
-	// Alternative paths for compatibility
-	router.GET("/cartodb/:style/:z/:x/:y", tileHandler.ProxyCartoDB)
-	router.GET("/:style/:z/:x/:y", tileHandler.ProxyCartoDB)
+	// Tile storage management
+	router.GET("/tiles/list", tileHandler.ListStoredTiles)
+	router.GET("/tiles/stats", tileHandler.GetRequestStats)
 
 	// Start server
 	log.Printf("Starting Go Tiles API server on port %s", port)
