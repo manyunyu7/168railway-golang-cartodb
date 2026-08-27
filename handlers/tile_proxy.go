@@ -21,6 +21,7 @@ type TileProxyHandler struct {
 	cacheDir       string
 	tilesDir       string // Permanent tiles storage directory
 	cacheTTL       time.Duration
+	cacheRetention time.Duration // how long expired tiles are kept for stale fallback
 	client         *http.Client
 	railwayClient  *http.Client // Separate client for OpenRailwayMap (no compression)
 	requestCount   int64
@@ -29,8 +30,42 @@ type TileProxyHandler struct {
 	totalBytes     int64
 	subdomainIdx   uint32
 	// Request tracking for statistics
-	tileHits       sync.Map // map[string]*int64 - tracks hits per tile (z/x/y)
-	zoomHits       sync.Map // map[string]*int64 - tracks hits per zoom level
+	tileHits sync.Map // map[string]*int64 - tracks hits per tile (z/x/y)
+	zoomHits sync.Map // map[string]*int64 - tracks hits per zoom level
+}
+
+// CARTO answers with HTTP 200 and an "API KEY REQUIRED" watermark tile when it
+// rate-limits us, so the status code alone can't tell a good tile from a bad
+// one. These are the md5s of the placeholder variants seen in production; a
+// body matching one of them is never cached and never served.
+// Extend at runtime with WATERMARK_MD5=<hash>,<hash>.
+var cartoWatermarkHashes = map[string]bool{
+	"69bb34daaaad0186e92c64504bd01461": true, // "API KEY REQUIRED" — light bg
+	"8b51f779c928eaff650e565aa322842a": true, // "API KEY REQUIRED" — grey-blue bg
+	"2708e5543f51a7221d06a0b82006d486": true, // "API KEY REQUIRED" — green-grey bg
+	"f27d9de7f80c13501f470595e327aa6d": true, // "Map data not yet available"
+}
+
+func init() {
+	for _, h := range strings.Split(os.Getenv("WATERMARK_MD5"), ",") {
+		if h = strings.TrimSpace(strings.ToLower(h)); h != "" {
+			cartoWatermarkHashes[h] = true
+		}
+	}
+}
+
+// errWatermarkTile is retryable: another CARTO subdomain often serves the real
+// tile even while one is throttling us.
+var errWatermarkTile = fmt.Errorf("upstream returned a watermark/placeholder tile")
+
+// isWatermarkTile hashes only small bodies — every known placeholder is under
+// 4 KB, while real tiles with content are bigger, so this costs nothing on the
+// hot path.
+func isWatermarkTile(data []byte) bool {
+	if len(data) == 0 || len(data) > 4096 {
+		return false
+	}
+	return cartoWatermarkHashes[fmt.Sprintf("%x", md5.Sum(data))]
 }
 
 func NewTileProxyHandler() *TileProxyHandler {
@@ -54,10 +89,23 @@ func NewTileProxyHandler() *TileProxyHandler {
 		}
 	}
 
+	// Expired tiles are not deleted right away — they are the fallback when
+	// upstream throttles us. Defaults to 90 days.
+	cacheRetentionHours := 2160
+	if r := os.Getenv("CACHE_RETENTION_HOURS"); r != "" {
+		if hours, err := strconv.Atoi(r); err == nil {
+			cacheRetentionHours = hours
+		}
+	}
+	if cacheRetentionHours < cacheTTLHours {
+		cacheRetentionHours = cacheTTLHours
+	}
+
 	handler := &TileProxyHandler{
-		cacheDir: cacheDir,
-		tilesDir: tilesDir,
-		cacheTTL: time.Duration(cacheTTLHours) * time.Hour,
+		cacheDir:       cacheDir,
+		tilesDir:       tilesDir,
+		cacheTTL:       time.Duration(cacheTTLHours) * time.Hour,
+		cacheRetention: time.Duration(cacheRetentionHours) * time.Hour,
 		client: &http.Client{
 			Timeout: 30 * time.Second,
 			Transport: &http.Transport{
@@ -94,20 +142,20 @@ func (h *TileProxyHandler) ProxyCartoDB(c *gin.Context) {
 
 	// Validate style parameter
 	validStyles := map[string]bool{
-		"light_all":             true,
-		"dark_all":              true,
-		"light_nolabels":        true,
-		"dark_nolabels":         true,
-		"light_only_labels":     true,
-		"dark_only_labels":      true,
-		"voyager":               true,
-		"voyager_nolabels":      true,
-		"voyager_only_labels":   true,
-		"positron":              true,
-		"positron_nolabels":     true,
-		"positron_only_labels":  true,
-		"dark_matter":           true,
-		"dark_matter_nolabels":  true,
+		"light_all":               true,
+		"dark_all":                true,
+		"light_nolabels":          true,
+		"dark_nolabels":           true,
+		"light_only_labels":       true,
+		"dark_only_labels":        true,
+		"voyager":                 true,
+		"voyager_nolabels":        true,
+		"voyager_only_labels":     true,
+		"positron":                true,
+		"positron_nolabels":       true,
+		"positron_only_labels":    true,
+		"dark_matter":             true,
+		"dark_matter_nolabels":    true,
 		"dark_matter_only_labels": true,
 	}
 
@@ -153,12 +201,29 @@ func (h *TileProxyHandler) ProxyCartoDB(c *gin.Context) {
 		}
 	}
 
-	// Cache miss - fetch from CartoDB
+	// Cache miss - fetch from CartoDB. A watermark answer is retried against the
+	// other subdomains before giving up: throttling is usually per-edge.
 	atomic.AddInt64(&h.cacheMisses, 1)
-	tileData, err := h.fetchTileFromCartoDB(style, z, x, y, isRetina)
+	var tileData []byte
+	var err error
+	for attempt := 0; attempt < 4; attempt++ {
+		tileData, err = h.fetchTileFromCartoDB(style, z, x, y, isRetina)
+		if err != errWatermarkTile {
+			break
+		}
+	}
 	if err != nil {
+		// Prefer a stale-but-real tile over a placeholder. The cleanup job keeps
+		// expired tiles around precisely for this.
+		if stale, sErr := os.ReadFile(cacheFilePath); sErr == nil && len(stale) > 0 && !isWatermarkTile(stale) {
+			atomic.AddInt64(&h.cacheHits, 1)
+			h.serveCachedTile(c, stale, true)
+			return
+		}
+		// Nothing usable: an empty 204 leaves a blank square the basemap can live
+		// with, and no-store keeps the browser from pinning the failure.
 		c.Header("Cache-Control", "no-store, no-cache, must-revalidate")
-		c.JSON(http.StatusInternalServerError, gin.H{"error": fmt.Sprintf("Failed to fetch tile: %v", err)})
+		c.Status(http.StatusNoContent)
 		return
 	}
 
@@ -216,6 +281,10 @@ func (h *TileProxyHandler) fetchTileFromCartoDB(style, z, x, y string, isRetina 
 		return nil, fmt.Errorf("failed to read response: %v", err)
 	}
 
+	if isWatermarkTile(data) {
+		return nil, errWatermarkTile
+	}
+
 	return data, nil
 }
 
@@ -255,7 +324,7 @@ func (h *TileProxyHandler) cleanupCache() {
 			return nil
 		}
 
-		if time.Since(info.ModTime()) > h.cacheTTL {
+		if time.Since(info.ModTime()) > h.cacheRetention {
 			os.Remove(path)
 		}
 
@@ -298,9 +367,9 @@ func (h *TileProxyHandler) GetCacheStats(c *gin.Context) {
 			"total_bytes_served": atomic.LoadInt64(&h.totalBytes),
 		},
 		"config": gin.H{
-			"cache_ttl_hours":  int(h.cacheTTL.Hours()),
-			"cache_directory":  h.cacheDir,
-			"cache_type":       "ssd_only",
+			"cache_ttl_hours": int(h.cacheTTL.Hours()),
+			"cache_directory": h.cacheDir,
+			"cache_type":      "ssd_only",
 		},
 	})
 }
@@ -411,9 +480,9 @@ func (h *TileProxyHandler) GetRequestStats(c *gin.Context) {
 	})
 
 	c.JSON(http.StatusOK, gin.H{
-		"top_requested_tiles": topTiles,
-		"requests_by_zoom":    zoomStats,
-		"total_tile_requests": totalHits,
+		"top_requested_tiles":    topTiles,
+		"requests_by_zoom":       zoomStats,
+		"total_tile_requests":    totalHits,
 		"unique_tiles_requested": len(tileHits),
 	})
 }
@@ -601,6 +670,204 @@ func (h *TileProxyHandler) saveRailwayTile(tilePath string, data []byte) {
 	if err := os.MkdirAll(filepath.Dir(tilePath), 0755); err == nil {
 		os.WriteFile(tilePath, data, 0644)
 	}
+}
+
+// ProxyOSM handles OpenStreetMap tile requests
+func (h *TileProxyHandler) ProxyOSM(c *gin.Context) {
+	atomic.AddInt64(&h.requestCount, 1)
+
+	z := c.Param("z")
+	x := c.Param("x")
+	y := c.Param("y")
+
+	// Validate coordinates
+	if !isValidCoordinate(z) || !isValidCoordinate(x) {
+		c.JSON(http.StatusBadRequest, gin.H{"error": "Invalid coordinates"})
+		return
+	}
+
+	// Handle .png extension
+	y = strings.TrimSuffix(y, ".png")
+
+	if !isValidCoordinate(y) {
+		c.JSON(http.StatusBadRequest, gin.H{"error": "Invalid y coordinate"})
+		return
+	}
+
+	// Create cache key
+	cacheKey := fmt.Sprintf("osm_%s_%s_%s", z, x, y)
+
+	// Try file cache
+	cacheFilePath := h.getCacheFilePath(cacheKey)
+	if fileInfo, err := os.Stat(cacheFilePath); err == nil {
+		if time.Since(fileInfo.ModTime()) < h.cacheTTL {
+			if data, err := os.ReadFile(cacheFilePath); err == nil {
+				atomic.AddInt64(&h.cacheHits, 1)
+				h.serveCachedTile(c, data, true)
+				return
+			}
+		}
+	}
+
+	// Cache miss - fetch from OSM
+	atomic.AddInt64(&h.cacheMisses, 1)
+	tileData, err := h.fetchTileFromOSM(z, x, y)
+	if err != nil {
+		c.Header("Cache-Control", "no-store, no-cache, must-revalidate")
+		c.JSON(http.StatusInternalServerError, gin.H{"error": fmt.Sprintf("Failed to fetch tile: %v", err)})
+		return
+	}
+
+	// Update statistics
+	atomic.AddInt64(&h.totalBytes, int64(len(tileData)))
+
+	// Cache the tile to disk
+	go h.cacheTile(cacheFilePath, tileData)
+
+	// Serve the tile
+	h.serveCachedTile(c, tileData, false)
+}
+
+func (h *TileProxyHandler) fetchTileFromOSM(z, x, y string) ([]byte, error) {
+	// Use subdomain rotation for load balancing
+	subdomains := []string{"a", "b", "c"}
+	idx := atomic.AddUint32(&h.subdomainIdx, 1) % uint32(len(subdomains))
+	subdomain := subdomains[idx]
+
+	tileURL := fmt.Sprintf("https://%s.tile.openstreetmap.org/%s/%s/%s.png",
+		subdomain, z, x, y)
+
+	// Create request
+	req, err := http.NewRequest("GET", tileURL, nil)
+	if err != nil {
+		return nil, fmt.Errorf("failed to create request: %v", err)
+	}
+
+	// Set headers - OSM requires proper User-Agent
+	req.Header.Set("User-Agent", "Go-Tiles-API/1.0 (tile proxy service)")
+	req.Header.Set("Accept", "image/png,image/*,*/*;q=0.8")
+	req.Header.Set("Accept-Encoding", "gzip, deflate")
+
+	// Make request
+	resp, err := h.client.Do(req)
+	if err != nil {
+		return nil, fmt.Errorf("failed to fetch tile: %v", err)
+	}
+	defer resp.Body.Close()
+
+	if resp.StatusCode != http.StatusOK {
+		return nil, fmt.Errorf("OSM returned status: %d", resp.StatusCode)
+	}
+
+	// Read response
+	data, err := io.ReadAll(resp.Body)
+	if err != nil {
+		return nil, fmt.Errorf("failed to read response: %v", err)
+	}
+
+	return data, nil
+}
+
+// ProxyArcGIS handles ArcGIS World Imagery (satellite) tile requests
+func (h *TileProxyHandler) ProxyArcGIS(c *gin.Context) {
+	atomic.AddInt64(&h.requestCount, 1)
+
+	z := c.Param("z")
+	x := c.Param("x")
+	y := c.Param("y")
+
+	// Validate coordinates
+	if !isValidCoordinate(z) || !isValidCoordinate(x) {
+		c.JSON(http.StatusBadRequest, gin.H{"error": "Invalid coordinates"})
+		return
+	}
+
+	// Handle file extensions
+	y = strings.TrimSuffix(y, ".png")
+	y = strings.TrimSuffix(y, ".jpg")
+	y = strings.TrimSuffix(y, ".jpeg")
+
+	if !isValidCoordinate(y) {
+		c.JSON(http.StatusBadRequest, gin.H{"error": "Invalid y coordinate"})
+		return
+	}
+
+	// Create cache key
+	cacheKey := fmt.Sprintf("arcgis_%s_%s_%s", z, x, y)
+
+	// Try file cache
+	cacheFilePath := h.getCacheFilePath(cacheKey)
+	if fileInfo, err := os.Stat(cacheFilePath); err == nil {
+		if time.Since(fileInfo.ModTime()) < h.cacheTTL {
+			if data, err := os.ReadFile(cacheFilePath); err == nil {
+				atomic.AddInt64(&h.cacheHits, 1)
+				h.serveArcGISTile(c, data, true)
+				return
+			}
+		}
+	}
+
+	// Cache miss - fetch from ArcGIS
+	atomic.AddInt64(&h.cacheMisses, 1)
+	tileData, err := h.fetchTileFromArcGIS(z, x, y)
+	if err != nil {
+		c.Header("Cache-Control", "no-store, no-cache, must-revalidate")
+		c.JSON(http.StatusInternalServerError, gin.H{"error": fmt.Sprintf("Failed to fetch tile: %v", err)})
+		return
+	}
+
+	// Update statistics
+	atomic.AddInt64(&h.totalBytes, int64(len(tileData)))
+
+	// Cache the tile to disk
+	go h.cacheTile(cacheFilePath, tileData)
+
+	// Serve the tile
+	h.serveArcGISTile(c, tileData, false)
+}
+
+func (h *TileProxyHandler) fetchTileFromArcGIS(z, x, y string) ([]byte, error) {
+	// ArcGIS World Imagery uses z/y/x order (not z/x/y)
+	tileURL := fmt.Sprintf("https://server.arcgisonline.com/ArcGIS/rest/services/World_Imagery/MapServer/tile/%s/%s/%s",
+		z, y, x)
+
+	// Create request
+	req, err := http.NewRequest("GET", tileURL, nil)
+	if err != nil {
+		return nil, fmt.Errorf("failed to create request: %v", err)
+	}
+
+	// Set headers
+	req.Header.Set("User-Agent", "Go-Tiles-API/1.0")
+	req.Header.Set("Accept", "image/jpeg,image/png,image/*,*/*;q=0.8")
+	req.Header.Set("Accept-Encoding", "gzip, deflate")
+
+	// Make request
+	resp, err := h.client.Do(req)
+	if err != nil {
+		return nil, fmt.Errorf("failed to fetch tile: %v", err)
+	}
+	defer resp.Body.Close()
+
+	if resp.StatusCode != http.StatusOK {
+		return nil, fmt.Errorf("ArcGIS returned status: %d", resp.StatusCode)
+	}
+
+	// Read response
+	data, err := io.ReadAll(resp.Body)
+	if err != nil {
+		return nil, fmt.Errorf("failed to read response: %v", err)
+	}
+
+	return data, nil
+}
+
+func (h *TileProxyHandler) serveArcGISTile(c *gin.Context, data []byte, fromCache bool) {
+	c.Header("Content-Type", "image/jpeg")
+	c.Header("Cache-Control", "public, max-age=86400, immutable")
+	c.Header("X-Cache", fmt.Sprintf("%v", fromCache))
+	c.Header("X-Tiles-API", "1.0")
+	c.Data(http.StatusOK, "image/jpeg", data)
 }
 
 func (h *TileProxyHandler) fetchTileFromOpenRailwayMap(style, z, x, y string) ([]byte, error) {

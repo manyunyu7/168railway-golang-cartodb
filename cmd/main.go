@@ -56,9 +56,16 @@ func main() {
 		})
 	})
 
+	// Map tile endpoints - OpenStreetMap
+	router.GET("/osm/:z/:x/:y", tileHandler.ProxyOSM)
+
 	// Map tile endpoints - CartoDB
 	router.GET("/tiles/:style/:z/:x/:y", tileHandler.ProxyCartoDB)
 	router.GET("/cartodb/:style/:z/:x/:y", tileHandler.ProxyCartoDB)
+
+	// Map tile endpoints - ArcGIS World Imagery (satellite)
+	router.GET("/arcgis/:z/:x/:y", tileHandler.ProxyArcGIS)
+	router.GET("/satellite/:z/:x/:y", tileHandler.ProxyArcGIS)
 
 	// Map tile endpoints - OpenRailwayMap
 	// Uses smart handler that detects style vs z coordinate
