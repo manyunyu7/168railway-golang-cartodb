@@ -59,6 +59,9 @@ func main() {
 	// Map tile endpoints - OpenStreetMap
 	router.GET("/osm/:z/:x/:y", tileHandler.ProxyOSM)
 
+	// Map tile endpoints - OpenTopoMap
+	router.GET("/topo/:z/:x/:y", tileHandler.ProxyTopo)
+
 	// Map tile endpoints - CartoDB
 	router.GET("/tiles/:style/:z/:x/:y", tileHandler.ProxyCartoDB)
 	router.GET("/cartodb/:style/:z/:x/:y", tileHandler.ProxyCartoDB)
